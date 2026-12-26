@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import BadZipFile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, Reference
@@ -106,6 +107,67 @@ class SnapshotTests(unittest.TestCase):
 
 
 class WorkbookContractTests(unittest.TestCase):
+    def test_first_run_creates_template_only_at_save(self):
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.object(main, "DATA_DIR", Path(tmp_dir)):
+            wb, target = main.load_or_inherit_workbook()
+            self.assertFalse(target.exists())
+            main.save_workbook(wb, target)
+            result = load_workbook(target)
+            self.assertEqual(result.sheetnames, main.SHEET_ORDER)
+            for title in main.AUTO_SHEETS:
+                self.assertEqual(list(next(result[title].values)), main.HEADERS)
+            self.assertIsNone(result[main.MANUAL_SHEET]["A1"].value)
+            result.close()
+
+    def test_legacy_migration_uses_memory_copy_only(self):
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.object(main, "DATA_DIR", Path(tmp_dir)):
+            source = Path(tmp_dir) / "fund_tracker_2000-01-01.xlsx"
+            wb = Workbook()
+            wb.active.title = "私募"
+            wb.active.append(["代码", "名称"])
+            wb.active.append(["P1", "样本", 1.1, None, None, 0.1, 0.2, 0.3])
+            wb.save(source)
+            original = source.read_bytes()
+            with patch.object(main, "merge_legacy_sheets", side_effect=ValueError("迁移中断")):
+                with self.assertRaises(ValueError):
+                    main.load_or_inherit_workbook()
+            self.assertFalse(main.get_today_filename().exists())
+            result, target = main.load_or_inherit_workbook()
+            self.assertNotIn("私募", result.sheetnames)
+            self.assertEqual([c.value for c in result[main.MANUAL_SHEET][2]],
+                             ["P1", "样本", 1.1, 0.1, 0.2, 0.3])
+            main.save_workbook(result, target)
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_bad_history_never_becomes_an_empty_today_file(self):
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.object(main, "DATA_DIR", Path(tmp_dir)):
+            source = Path(tmp_dir) / "fund_tracker_2000-01-01.xlsx"
+            source.write_bytes(b"invalid")
+            with self.assertRaises(BadZipFile):
+                main.load_or_inherit_workbook()
+            self.assertEqual(source.read_bytes(), b"invalid")
+            self.assertFalse(main.get_today_filename().exists())
+
+    def test_failed_save_or_replace_preserves_existing_file_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            target = Path(tmp_dir) / "today.xlsx"
+            wb = Workbook()
+            wb.active["A1"] = "原始数据"
+            wb.save(target)
+            original = target.read_bytes()
+            wb.active["A1"] = "变更"
+
+            def interrupted_write(path):
+                Path(path).write_bytes(b"partial")
+                raise OSError("模拟写入中断")
+
+            for failure in (patch.object(wb, "save", side_effect=interrupted_write),
+                            patch.object(main.os, "replace", side_effect=PermissionError("文件被占用"))):
+                with failure, self.assertRaises(OSError):
+                    main.save_workbook(wb, target)
+                self.assertEqual(target.read_bytes(), original)
+                self.assertEqual(list(Path(tmp_dir).iterdir()), [target])
+
     def test_reorder_sheets_preserves_unknown_sheets(self):
         wb = Workbook()
         wb.remove(wb.active)
@@ -165,7 +227,8 @@ class WorkbookContractTests(unittest.TestCase):
             main.adjust_auto_sheet_column_widths(inherited)
             main.configure_auto_sheet_views(inherited)
             main.reorder_sheets(inherited)
-            inherited.save(target)
+            self.assertFalse(target.exists())
+            main.save_workbook(inherited, target)
             inherited.close()
 
             result = load_workbook(target)

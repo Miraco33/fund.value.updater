@@ -24,7 +24,7 @@ import time
 import logging
 import math
 import re
-import shutil
+import tempfile
 import random
 from pathlib import Path
 from datetime import datetime
@@ -127,47 +127,35 @@ def find_latest_historical_file(exclude_date: datetime = None):
     ensure_data_dir()
     today_date = exclude_date.date()
     pattern = re.compile(r'^(?:fund_tracker|营业部关注基金追踪表)_(\d{4}-\d{2}-\d{2})\.xlsx$')
-    historical_files = []
-    
+    latest = None
+    latest_date = None
+    for path in DATA_DIR.iterdir():
+        match = pattern.match(path.name)
+        if not match or not path.is_file():
+            continue
+        try:
+            file_date = datetime.strptime(match.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if file_date < today_date and (latest_date is None or file_date > latest_date):
+            latest, latest_date = path, file_date
+    return latest
+
+
+def save_workbook(wb, file_path: Path):
+    """在目标目录完整写入后再替换，保存异常时保留原工作簿。"""
+    with tempfile.NamedTemporaryFile(dir=file_path.parent, suffix=".xlsx", delete=False) as tmp:
+        temp_path = Path(tmp.name)
     try:
-        for filename in os.listdir(DATA_DIR):
-            match = pattern.match(filename)
-            if match:
-                try:
-                    file_date_str = match.group(1)
-                    file_date = datetime.strptime(file_date_str, "%Y-%m-%d").date()
-                    file_path = DATA_DIR / filename
-                    if file_date < today_date and file_path.exists():
-                        historical_files.append((file_date, file_path))
-                except ValueError:
-                    continue
-    except OSError:
-        return None
-    
-    if not historical_files:
-        return None
-    
-    historical_files.sort(key=lambda x: x[0], reverse=True)
-    return historical_files[0][1]
-
-
-def copy_workbook(src_path: Path, dst_path: Path):
-    """
-    复制工作簿：将所有Sheet和所有数据完整复制到新文件，保留格式
-    
-    参数:
-        src_path: 源文件路径
-        dst_path: 目标文件路径
-    返回:
-        复制后的工作簿对象
-    """
-    shutil.copy2(src_path, dst_path)
-    return load_workbook(dst_path)
+        wb.save(temp_path)
+        os.replace(temp_path, file_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 # ===================== 工作簿创建与加载 =====================
 
-def create_template_workbook(file_path: Path):
+def create_template_workbook():
     """创建带有所有 Sheet 和表头的模板 Excel 文件，按 SHEET_ORDER 顺序创建"""
     wb = Workbook()
     wb.remove(wb.active)
@@ -178,8 +166,6 @@ def create_template_workbook(file_path: Path):
         if sheet_name != MANUAL_SHEET:
             ws.append(HEADERS)
     
-    wb.save(file_path)
-    logging.info(f"已创建当日模板文件：{file_path}")
     return wb
 
 
@@ -315,63 +301,30 @@ def load_or_inherit_workbook():
     file_path = get_today_filename()
     
     if file_path.exists():
-        # 保留公式；data_only=True 会把公式替换为缓存值并可能在保存时丢失公式。
         wb = load_workbook(file_path)
         logging.info(f"已加载当日文件：{file_path}")
-
-        
-        # 确保所有需要的 Sheet 存在且有表头
-        for sheet_name in ALL_SHEETS:
-            if sheet_name not in wb.sheetnames:
-                ws_new = wb.create_sheet(title=sheet_name)
-                if sheet_name != MANUAL_SHEET:
-                    ws_new.append(HEADERS)
-                logging.info(f"已补充缺失的 Sheet：{sheet_name}")
-            else:
-                ws = wb[sheet_name]
-                # 私募资管不处理表头，保留手动内容
-                if sheet_name == MANUAL_SHEET:
-                    pass
-                elif ws.max_row < 1:
-                    ws.append(HEADERS)
-                else:
-                    ensure_sheet_headers(ws)
-        
-        reorder_sheets(wb)
-        return wb, file_path
     else:
-        # 当天文件不存在，尝试从历史文件继承
         prev_file = find_latest_historical_file()
-        if prev_file:
-            logging.info(f"当天文件不存在，从历史文件 {prev_file.name} 继承追踪列表")
-            try:
-                wb = copy_workbook(prev_file, file_path)
-                # 处理"私募"和"资管"Sheet的合并（兼容旧版本）
-                merge_legacy_sheets(wb)
-                
-                # 确保所有需要的 Sheet 存在
-                for sheet_name in ALL_SHEETS:
-                    if sheet_name not in wb.sheetnames:
-                        ws_new = wb.create_sheet(title=sheet_name)
-                        if sheet_name != MANUAL_SHEET:
-                            ws_new.append(HEADERS)
-                        logging.info(f"已补充缺失的 Sheet：{sheet_name}")
-                    else:
-                        # 私募资管不处理表头，保留手动内容
-                        if sheet_name != MANUAL_SHEET:
-                            ensure_sheet_headers(wb[sheet_name])
-                
-                reorder_sheets(wb)
-                return wb, file_path
-            except Exception as e:
-                logging.warning(f"复制历史文件失败：{e}，将创建新模板")
-                wb = create_template_workbook(file_path)
-                return wb, file_path
-        else:
-            # 没有历史文件，创建新模板
+        if prev_file is None:
             logging.info("未找到历史文件，创建新模板")
-            wb = create_template_workbook(file_path)
-            return wb, file_path
+            return create_template_workbook(), file_path
+
+        logging.info(f"当天文件不存在，从历史文件 {prev_file.name} 继承追踪列表")
+        # 在内存副本上迁移。读取、迁移失败时终止，避免空模板成为新的继承来源。
+        wb = load_workbook(prev_file)
+        merge_legacy_sheets(wb)
+
+    for sheet_name in ALL_SHEETS:
+        if sheet_name not in wb.sheetnames:
+            ws = wb.create_sheet(title=sheet_name)
+            if sheet_name != MANUAL_SHEET:
+                ws.append(HEADERS)
+            logging.info(f"已补充缺失的 Sheet：{sheet_name}")
+        elif sheet_name != MANUAL_SHEET:
+            ensure_sheet_headers(wb[sheet_name])
+
+    reorder_sheets(wb)
+    return wb, file_path
 
 
 # ===================== 基金代码处理 =====================
@@ -1104,8 +1057,7 @@ def main():
     # 仅为自动处理的 Sheet 配置筛选和冻结窗格；手动/自定义 Sheet 保持原样。
     configure_auto_sheet_views(wb)
 
-    # 保存文件（覆盖）
-    wb.save(file_path)
+    save_workbook(wb, file_path)
 
     
     # 输出完成信息
