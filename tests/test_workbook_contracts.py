@@ -21,6 +21,90 @@ class RequestTimeoutTests(unittest.TestCase):
                     original.assert_called_with("https://example.invalid", timeout=timeout)
 
 
+class SnapshotTests(unittest.TestCase):
+    def test_each_run_shares_successful_snapshots_across_sheets(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            patch.object(main, "DATA_DIR", Path(tmp_dir)),
+            patch.object(main, "HAS_AKSHARE", True),
+            patch.object(main, "load_fund_name_map", return_value={"000001": "样本"}),
+            patch.object(main, "fetch_fund_data", side_effect=[
+                {"nav": 1.1, "today_pct": 2}, {"nav": 1.2, "today_pct": -1}
+            ]) as fetch,
+            patch.object(main.time, "sleep") as sleep,
+            patch("builtins.print"),
+        ):
+            path = main.get_today_filename()
+            wb = Workbook()
+            wb.active.title = main.MANUAL_SHEET
+            wb.active["A2"] = "000999"
+            for sheet, code in zip(main.AUTO_SHEETS, (1, "000001", "1")):
+                ws = wb.create_sheet(sheet)
+                ws.append(main.HEADERS)
+                ws.append([code])
+            wb.save(path)
+
+            for i, (nav, growth) in enumerate([(1.1, 0.02), (1.2, -0.01)], start=1):
+                main.main()
+                self.assertEqual(fetch.call_count, i)
+                self.assertEqual(sleep.call_count, i)
+                fetch.assert_called_with("000001")
+                result = load_workbook(path)
+                self.assertEqual(result[main.MANUAL_SHEET]["A2"].value, "000999")
+                for sheet in main.AUTO_SHEETS:
+                    self.assertEqual([c.value for c in result[sheet]["B2:D2"][0]],
+                                     ["样本", nav, growth])
+                result.close()
+
+    def test_repeated_code_retries_failure_and_empty_data_with_throttling(self):
+        ws = Workbook().active
+        ws.title = "ETF"
+        ws.append(main.HEADERS)
+        for _ in range(4):
+            ws.append(["000001"])
+        responses = [RuntimeError("离线故障"), {"is_building_period": True, "name": "样本"},
+                     {"nav": 1.3, "today_pct": 1}]
+        with (
+            patch.object(main, "fetch_fund_data", side_effect=responses) as fetch,
+            patch.object(main, "fetch_fund_name_from_akshare", return_value=None),
+            patch.object(main.time, "sleep") as sleep,
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            self.assertEqual(main.update_sheet(ws), (4, 3, 1))
+        self.assertIn("离线故障", logs.output[0])
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(sleep.call_count, 3)
+        for call in sleep.call_args_list:
+            self.assertTrue(main.REQUEST_INTERVAL_MIN <= call.args[0] <= main.REQUEST_INTERVAL_MAX)
+        self.assertEqual([ws[f"C{i}"].value for i in (2, 3)], [1.3, 1.3])
+        self.assertEqual(ws["B4"].value, "数据获取失败")
+
+    def test_manual_and_custom_sheets_are_skipped_even_when_called_directly(self):
+        with patch.object(main, "fetch_fund_data") as fetch:
+            for title in (main.MANUAL_SHEET, "自定义"):
+                ws = Workbook().active
+                ws.title = title
+                ws["A2"] = "000001"
+                self.assertEqual(main.update_sheet(ws), (0, 0, 0))
+                self.assertEqual(ws.dimensions, "A2:A2")
+            fetch.assert_not_called()
+
+    def test_name_map_preserves_leading_zeros_and_last_nonempty_name(self):
+        table = main.pd.DataFrame({"代码": [" 000001 ", "000001", "000001", " "],
+                                   "简称": ["旧名", " 新名 ", "", "无效"]})
+        with (
+            patch.object(main, "_fund_name_map", None),
+            patch.object(main, "HAS_AKSHARE", True),
+            patch.object(main, "ak", create=True) as ak,
+        ):
+            ak.fund_name_em.return_value = table
+            self.assertEqual(main.load_fund_name_map(), {"000001": "新名"})
+            main._fund_name_map = None
+            ak.fund_name_em.side_effect = RuntimeError("离线故障")
+            ak.fund_em_fund_name.return_value = table
+            self.assertEqual(main.load_fund_name_map(), {"000001": "新名"})
+
+
 class WorkbookContractTests(unittest.TestCase):
     def test_reorder_sheets_preserves_unknown_sheets(self):
         wb = Workbook()

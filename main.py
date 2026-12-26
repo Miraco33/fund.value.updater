@@ -416,6 +416,18 @@ def get_codes_from_sheet(ws):
 
 # ===================== 基金名称映射 =====================
 
+def _add_fund_names(mapping, codes, names):
+    """直接遍历所需的两列，避免为每行构建 pandas Series。"""
+    for code, name in zip(codes, names):
+        try:
+            fund_code = str(code).strip()
+            fund_name = str(name).strip()
+        except Exception:
+            continue
+        if fund_code and fund_name:
+            mapping[fund_code] = fund_name
+
+
 def load_fund_name_map():
     """
     一次性加载全量基金名称映射
@@ -444,14 +456,7 @@ def load_fund_name_map():
                     name_col = col
             
             if code_col and name_col:
-                for _, row in all_funds.iterrows():
-                    try:
-                        fund_code = str(row[code_col]).strip()
-                        fund_name = str(row[name_col]).strip()
-                        if fund_code and fund_name:
-                            _fund_name_map[fund_code] = fund_name
-                    except Exception:
-                        continue
+                _add_fund_names(_fund_name_map, all_funds[code_col], all_funds[name_col])
     except Exception as e:
         logging.warning(f"获取全量基金名称映射失败：{e}，将尝试备用接口")
         try:
@@ -467,14 +472,7 @@ def load_fund_name_map():
                         name_col = col
                 
                 if code_col and name_col:
-                    for _, row in name_df.iterrows():
-                        try:
-                            fund_code = str(row[code_col]).strip()
-                            fund_name = str(row[name_col]).strip()
-                            if fund_code and fund_name:
-                                _fund_name_map[fund_code] = fund_name
-                        except Exception:
-                            continue
+                    _add_fund_names(_fund_name_map, name_df[code_col], name_df[name_col])
         except Exception:
             pass
     
@@ -890,7 +888,7 @@ def sort_sheet_by_daily_return(ws):
 
 # ===================== Sheet更新函数 =====================
 
-def update_sheet(ws, name_map=None):
+def update_sheet(ws, name_map=None, *, snapshots=None):
     """
     更新单个 Sheet：
     - 读取 A 列基金代码
@@ -902,9 +900,14 @@ def update_sheet(ws, name_map=None):
     参数:
         ws: 工作表对象
         name_map: 全量基金名称映射字典，如果提供则优先使用
+        snapshots: 仅在本次更新中跨表共享的有效净值结果
     返回:
         (总数量, 成功数量, 失败数量)
     """
+    if ws.title not in AUTO_SHEETS:
+        return 0, 0, 0
+    if snapshots is None:
+        snapshots = {}
     codes = get_codes_from_sheet(ws)
     total = len(codes)
     success = 0
@@ -920,8 +923,13 @@ def update_sheet(ws, name_map=None):
 
     for idx, (row_idx, code) in enumerate(codes, start=1):
         logging.info(f"[{ws.title}] {idx}/{total} 正在处理代码：{code}")
+        cached = code in snapshots
         try:
-            data = fetch_fund_data(code)
+            if cached:
+                data = snapshots[code]
+                logging.info(f"[{ws.title}] 代码 {code} 复用本次已获取的净值")
+            else:
+                data = fetch_fund_data(code)
             name = data.get("name")
             nav = data.get("nav")
             today_pct = data.get("today_pct")
@@ -941,7 +949,7 @@ def update_sheet(ws, name_map=None):
                 name = name_map[code]
             ws.cell(row=row_idx, column=2, value=name if name else None)
 
-            # 写入最新累计净值（C列）
+            # 写入最新单位净值（C列）
             ws.cell(row=row_idx, column=3, value=nav if nav is not None else "")
 
             # 写入各收益率（D-G列）
@@ -960,6 +968,8 @@ def update_sheet(ws, name_map=None):
             # 写入成立以来收益率（J列，第10列）
             ws.cell(row=row_idx, column=10, value=(since_inception_pct / 100.0 if since_inception_pct is not None else ""))
 
+            if not cached and not is_building_period and nav is not None and math.isfinite(nav):
+                snapshots[code] = data
             success += 1
         except Exception as e:
             error_msg = str(e)
@@ -988,8 +998,8 @@ def update_sheet(ws, name_map=None):
                 ws.cell(row=row_idx, column=2, value="数据获取失败")
                 failed += 1
         finally:
-            sleep_time = random.uniform(REQUEST_INTERVAL_MIN, REQUEST_INTERVAL_MAX)
-            time.sleep(sleep_time)
+            if not cached:
+                time.sleep(random.uniform(REQUEST_INTERVAL_MIN, REQUEST_INTERVAL_MAX))
 
     # 按当日收益率降序排列（私募资管Sheet自动跳过）
     sort_sheet_by_daily_return(ws)
@@ -1054,13 +1064,14 @@ def main():
     grand_total = 0
     grand_success = 0
     grand_failed = 0
+    snapshots = {}
     
     for sheet_name in AUTO_SHEETS:
         if sheet_name not in wb.sheetnames:
             logging.warning(f"工作簿中不存在 Sheet '{sheet_name}'，已跳过")
             continue
         ws = wb[sheet_name]
-        total, success, failed = update_sheet(ws, name_map=name_map)
+        total, success, failed = update_sheet(ws, name_map=name_map, snapshots=snapshots)
         grand_total += total
         grand_success += success
         grand_failed += failed
