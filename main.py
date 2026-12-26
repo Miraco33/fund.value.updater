@@ -3,14 +3,14 @@
 基金净值自动更新器
 
 依赖安装（在命令行中运行）：
-    pip install akshare pandas openpyxl
+    python -m pip install -r requirements.txt
 
 功能概述：
 1. 自动更新三个 Sheet："主推公募"、"ETF"、"个人关注产品"（10列表头 + 数据更新）
 2. "私募资管" Sheet 完全不处理，只完整复制继承（支持用户随意自定义表头、加列、改格式）
 3. 历史文件继承（跨日自动找最近历史文件复制所有内容）
 4. 全量基金名称映射（解决建仓期名称问题）
-5. 所有收益率均使用累计净值计算（含分红复利）
+5. 区间收益率基于“日增长率”几何累乘得到的归一化收益曲线计算
 6. 近1年波动率（年化标准差×√252）和夏普比率（无风险利率1.5%，无额外请求）
 7. 每次运行后按当日收益率对各Sheet降序排列（None置底）
 8. 更新时间统一写在 K1
@@ -34,9 +34,8 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.utils import get_column_letter
 
 # ===================== 网络请求补丁 =====================
-# 修复 AKShare 内部 requests.get 在部分网络环境（如存在无响应的 CDN 节点或 IPv6 丢包）下
-# 因默认无 timeout 而导致长时间阻塞（Windows TCP timeout 约 42s）的问题。
-# 强制加入连接超时机制（3秒），使其能极速 Failover（故障转移）到下一个健康的 IP。
+# 为 AKShare 调用链中未显式提供 timeout 的 requests.get 设置默认连接/读取超时。
+# 调用方显式传入 timeout 时保持原值；该补丁影响当前进程内后续 requests.get 调用。
 import requests
 _original_get = requests.get
 
@@ -108,9 +107,9 @@ def ensure_data_dir():
 
 
 def get_today_filename():
-    """生成当天 Excel 文件名：fund_tracker_YYYY-MM-DD.xlsx"""
+    """生成当天 Excel 文件名：营业部关注基金追踪表_YYYY-MM-DD.xlsx"""
     today_str = datetime.now().strftime("%Y-%m-%d")
-    return DATA_DIR / f"fund_tracker_{today_str}.xlsx"
+    return DATA_DIR / f"营业部关注基金追踪表_{today_str}.xlsx"
 
 
 def find_latest_historical_file(exclude_date: datetime = None):
@@ -127,7 +126,7 @@ def find_latest_historical_file(exclude_date: datetime = None):
     
     ensure_data_dir()
     today_date = exclude_date.date()
-    pattern = re.compile(r'^fund_tracker_(\d{4}-\d{2}-\d{2})\.xlsx$')
+    pattern = re.compile(r'^(?:fund_tracker|营业部关注基金追踪表)_(\d{4}-\d{2}-\d{2})\.xlsx$')
     historical_files = []
     
     try:
@@ -220,13 +219,11 @@ def ensure_sheet_headers(ws):
 
 
 def reorder_sheets(wb):
-    """按照 SHEET_ORDER 顺序重新排列工作簿中的 Sheet"""
-    sheet_dict = {sheet.title: sheet for sheet in wb.worksheets}
-    ordered_sheets = []
-    for sheet_name in SHEET_ORDER:
-        if sheet_name in sheet_dict:
-            ordered_sheets.append(sheet_dict[sheet_name])
-    wb._sheets = ordered_sheets
+    """先排列已知 Sheet，再保留未知 Sheet 的原始相对顺序。"""
+    # worksheets 不包含独立图表页。仅移动已知表，保留其余所有页的相对顺序。
+    for name in reversed(SHEET_ORDER):
+        if name in wb.sheetnames:
+            wb.move_sheet(wb[name], offset=-wb.sheetnames.index(name))
 
 
 def merge_legacy_sheets(wb):
@@ -318,8 +315,8 @@ def load_or_inherit_workbook():
     file_path = get_today_filename()
     
     if file_path.exists():
-        # data_only=True: 确保读取纯数据，避免 openpyxl 对现有单元格的缓存数据型存留
-        wb = load_workbook(file_path, data_only=True)
+        # 保留公式；data_only=True 会把公式替换为缓存值并可能在保存时丢失公式。
+        wb = load_workbook(file_path)
         logging.info(f"已加载当日文件：{file_path}")
 
         
@@ -504,7 +501,7 @@ def fetch_fund_name_from_akshare(code: str):
 def fetch_fund_data(code: str):
     """
     获取基金数据（使用单位净值走势接口，重构复权净值）
-    所有收益率均基于日增长率的几何累乘计算（反映真实的红利再投资复利曲线）
+    区间收益率基于日增长率的几何累乘计算，形成程序内部归一化收益曲线
 
     返回字典：
         {
@@ -521,7 +518,7 @@ def fetch_fund_data(code: str):
     if not HAS_AKSHARE:
         raise RuntimeError("akshare 未安装，无法获取基金数据")
 
-    # 使用单位净值走势作为数据源（其日增长率是除权平滑后的真实涨跌）
+    # 使用单位净值走势作为数据源，并读取其中的日增长率字段
     try:
         df = ak.fund_open_fund_info_em(symbol=code, indicator="单位净值走势")
     except Exception as e:
@@ -590,7 +587,7 @@ def fetch_fund_data(code: str):
     # 将无法转换为数字的置为0（比如上市第一天的空缺或节假日）
     daily_float = pd.to_numeric(daily_str, errors="coerce").fillna(0.0) / 100.0
     
-    # 构建从1.0开始的几何累乘真实复权曲线
+    # 构建从 1.0 起算的内部归一化收益曲线
     df["adj_nav"] = (1.0 + daily_float).cumprod()
 
     latest = df.iloc[-1]
@@ -668,7 +665,7 @@ def fetch_fund_data(code: str):
                 
                 if len(year_data) >= 5:
                     try:
-                        # 日收益率序列 (直接基于日增长率，而不是价格相比，这样最真实)
+                        # 日收益率序列直接使用数据源返回的日增长率
                         year_daily_returns = daily_float[year_mask]
                         if len(year_daily_returns) >= 2:
                             vol_decimal = year_daily_returns.std() * math.sqrt(252)
@@ -718,7 +715,7 @@ def format_sheet(ws):
     """
     格式化 Sheet（不包含列宽调整）：
     - A列（产品代码）设置为文本格式，防止前导零丢失
-    - C列（最新累计净值）：5位小数
+    - C列（最新单位净值）：5位小数
     - D-H列（各收益率+波动率）：百分比格式，2位小数
     - I列（夏普比率）：普通数字格式，2位小数（不带%）
     - J列（成立以来收益率）：百分比格式，2位小数
@@ -736,7 +733,7 @@ def format_sheet(ws):
 
     # 设置数字列格式
     if ws.max_row >= 2:
-        # C列：累计净值，5位小数
+        # C列：单位净值，5位小数
         for row in range(2, ws.max_row + 1):
             cell = ws.cell(row=row, column=3)
             if cell.value is not None and isinstance(cell.value, (int, float)):
@@ -976,29 +973,20 @@ def update_sheet(ws, name_map=None):
                 except Exception:
                     pass
 
-            # 检查是否是建仓期基金的异常
-            if "建仓期" in error_msg or "封闭期" in error_msg:
-                if name:
-                    logging.info(f"代码 {code} 为建仓期/封闭期基金，已取最新披露净值（非当日）或待手动补充")
-                    ws.cell(row=row_idx, column=2, value=name)
-                    for col in range(3, 11):  # C到J列全部清空
-                        ws.cell(row=row_idx, column=col, value="")
-                    success += 1
+            # 获取失败时先清空继承的旧指标，避免旧收益率参与本次排序。
+            for col in range(3, 11):
+                ws.cell(row=row_idx, column=col, value="")
+            if name:
+                if "建仓期" in error_msg or "封闭期" in error_msg:
+                    logging.info(f"代码 {code} 为建仓期/封闭期基金，已保留名称")
                 else:
-                    logging.warning(f"[{ws.title}] 代码 {code} 数据获取失败：{e}")
-                    ws.cell(row=row_idx, column=2, value="数据获取失败")
-                    failed += 1
-            else:
-                if name:
                     logging.warning(f"[{ws.title}] 代码 {code} 净值获取失败，但已获取名称：{e}")
-                    ws.cell(row=row_idx, column=2, value=name)
-                    for col in range(3, 11):  # C到J列全部清空
-                        ws.cell(row=row_idx, column=col, value="")
-                    success += 1
-                else:
-                    logging.warning(f"[{ws.title}] 代码 {code} 数据获取失败：{e}")
-                    ws.cell(row=row_idx, column=2, value="数据获取失败")
-                    failed += 1
+                ws.cell(row=row_idx, column=2, value=name)
+                success += 1
+            else:
+                logging.warning(f"[{ws.title}] 代码 {code} 数据获取失败：{e}")
+                ws.cell(row=row_idx, column=2, value="数据获取失败")
+                failed += 1
         finally:
             sleep_time = random.uniform(REQUEST_INTERVAL_MIN, REQUEST_INTERVAL_MAX)
             time.sleep(sleep_time)
@@ -1013,6 +1001,25 @@ def update_sheet(ws, name_map=None):
 
 
 
+def adjust_auto_sheet_column_widths(wb):
+    """仅调整自动处理 Sheet 的列宽。"""
+    for sheet_name in AUTO_SHEETS:
+        if sheet_name in wb.sheetnames:
+            adjust_column_widths(wb[sheet_name])
+
+
+def configure_auto_sheet_views(wb):
+    """仅配置自动处理 Sheet 的筛选和冻结窗格。"""
+    for sheet_name in AUTO_SHEETS:
+        if sheet_name not in wb.sheetnames:
+            continue
+        ws = wb[sheet_name]
+        if ws.max_row >= 1 and ws.max_column >= 1:
+            ws.auto_filter.ref = ws.dimensions
+            ws.freeze_panes = "B2"
+            logging.info(f"Sheet '{sheet_name}' 已启用表头自动筛选及首行首列冻结")
+
+
 # ===================== 主函数 =====================
 
 def main():
@@ -1024,7 +1031,7 @@ def main():
     # 显示启动信息
     logging.info("=" * 60)
     logging.info("基金净值更新器")
-    logging.info(f"自动处理Sheet表头：{len(HEADERS)} 列（A-H列，包含成立以来收益率%）")
+    logging.info(f"自动处理Sheet表头：{len(HEADERS)} 列（A-J列）")
     logging.info("Excel格式：A列文本格式、自动调整列宽、数字列2位小数+%符号")
     avg_interval = (REQUEST_INTERVAL_MIN + REQUEST_INTERVAL_MAX) / 2
     logging.info(f"[INFO] 数据获取间隔设为 {avg_interval:.1f} 秒（随机范围：{REQUEST_INTERVAL_MIN}-{REQUEST_INTERVAL_MAX}秒）")
@@ -1058,15 +1065,10 @@ def main():
         grand_success += success
         grand_failed += failed
     
-    # 在所有Sheet数据完全填充完毕后，统一调整列宽
-    logging.info("正在调整所有Sheet的列宽...")
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        if ws.title == MANUAL_SHEET:
-            logging.info(f"[INFO] '{MANUAL_SHEET}' Sheet 保留手动内容，未进行任何自动处理")
-        else:
-            adjust_column_widths(ws)
-    logging.info("[INFO] 列宽调整比例已优化（缩小约25%），长名称完整显示且不浪费空间")
+    # 仅调整自动处理 Sheet 的列宽；手动/自定义 Sheet 保持原样。
+    logging.info("正在调整自动处理 Sheet 的列宽...")
+    adjust_auto_sheet_column_widths(wb)
+    logging.info(f"[INFO] '{MANUAL_SHEET}' Sheet 及自定义 Sheet 保留原有内容和格式")
     logging.info("列宽调整完成")
     
     # 保存前重新排序 Sheet，确保显示顺序正确
@@ -1088,15 +1090,8 @@ def main():
             if keys_to_delete:
                 logging.info(f"Sheet '{sheet_name}': 清除了 {len(keys_to_delete)} 个空单元格")
     
-    # 为所有有数据的Sheet（包括私募资管）添加自动筛选和冻结窗格
-    for sheet_name in wb.sheetnames:
-        filter_ws = wb[sheet_name]
-        # 只要有一行一列数据就加上筛选器
-        if filter_ws.max_row >= 1 and filter_ws.max_column >= 1:
-            filter_ws.auto_filter.ref = filter_ws.dimensions
-            # 冻结第一行(表头)和第一列(代码)
-            filter_ws.freeze_panes = "B2"
-            logging.info(f"Sheet '{sheet_name}' 已启用表头自动筛选及首行首列冻结")
+    # 仅为自动处理的 Sheet 配置筛选和冻结窗格；手动/自定义 Sheet 保持原样。
+    configure_auto_sheet_views(wb)
 
     # 保存文件（覆盖）
     wb.save(file_path)

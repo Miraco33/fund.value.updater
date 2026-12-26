@@ -1,7 +1,12 @@
 @echo off
+setlocal
+cd /d "%~dp0"
 
-cd /d F:\Project\fund.value.updater
+set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
+if not exist "%PYTHON_EXE%" (
+    echo [ERROR] Project virtual environment not found: "%PYTHON_EXE%"
+    exit /b 1
+)
 
-"C:\Users\a1880\.conda\envs\fund_tracker\python.exe" main.py
-
-pause
+"%PYTHON_EXE%" "%~dp0main.py"
+exit /b %ERRORLEVEL%
